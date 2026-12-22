@@ -9,6 +9,7 @@
 
 /* Stub code to interface Ocaml with Expat */
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -27,11 +28,13 @@
 #include <caml/callback.h>
 #include <caml/fail.h>
 
-#define XML_Parser_val(v) (*((XML_Parser *) Data_custom_val(v)))
+#define XML_Native_val(v) (*((XML_Parser *) Data_custom_val(v)))
+#define XML_Parser_val(v) XML_Native_val(Field(v, 0))
+#define XML_Handlers_val(v) Field(v, 1)
 
 /*
  * Define the place where the handlers will be located inside the
- * handler tuple which is registered as global root. Handlers for
+ * handler tuple owned by the OCaml parser. Handlers for
  * new functions should go here.
  */
 enum expat_handler {
@@ -71,7 +74,7 @@ Val_option_string(const char *str)
 /*
  * Return NULL if we have None, Some str otherwise.
  */
-static char *
+static const char *
 String_option_val(value string_option)
 {
     if (Is_block(string_option))
@@ -80,34 +83,26 @@ String_option_val(value string_option)
 }
 
 static void
-xml_parser_finalize(value parser)
+xml_parser_finalize(value native)
 {
-    XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
-
-    /* The handlers are no longer needed */
-    *handlers = Val_unit;
-    caml_remove_global_root(handlers);
-
-    /* Free the memory occupied by the parser */
-    XML_ParserFree(xml_parser);
-    caml_stat_free(handlers);
+    XML_Parser xml_parser = XML_Native_val(native);
+    if (xml_parser != NULL) XML_ParserFree(xml_parser);
 }
 
 static int
 xml_parser_compare(value v1, value v2)
 {
-    XML_Parser p1 = XML_Parser_val(v1);
-    XML_Parser p2 = XML_Parser_val(v2);
-    if(p1 == p2) return 0;
-    if(p1 < p2) return -1;
+    XML_Parser p1 = XML_Native_val(v1);
+    XML_Parser p2 = XML_Native_val(v2);
+    if (p1 == p2) return 0;
+    if (p1 < p2) return -1;
     return 1;
 }
 
-static long
+static intnat
 xml_parser_hash(value v)
 {
-    return (long) XML_Parser_val(v);
+    return (intnat) XML_Native_val(v);
 }
 
 static struct custom_operations xml_parser_ops = {
@@ -119,45 +114,37 @@ static struct custom_operations xml_parser_ops = {
     custom_deserialize_default
 };
 
+/*
+ * The parser owns its handlers through an ordinary OCaml tuple. There
+ * is no permanent global root that could retain a callback/parser cycle.
+ * Allocate the wrapper before the native parser, so a native allocation
+ * failure or OCaml allocation failure cannot leak a parser.
+ */
 static value
-create_ocaml_expat_parser(XML_Parser xml_parser)
+create_ocaml_expat_parser(void)
 {
     CAMLparam0();
-
-    CAMLlocal1(parser);
+    CAMLlocal3(parser, native, handlers);
     int i;
-    value *handlers;
 
-    /*
-     * I don't know how to find out how much memory the parser consumes,
-     * so I've set some figures here, which seems to do well.
-     */
-    parser = caml_alloc_custom(&xml_parser_ops, sizeof(XML_Parser), 1, 5000);
-    XML_Parser_val(parser) = xml_parser;
-
-    /*
-     * Malloc a value for a tuple which will contain the callback
-     * handlers and register it as global root.
-     */
-    handlers = caml_stat_alloc(sizeof *handlers);
-    *handlers = Val_unit;
-    caml_register_global_root(handlers);
-
-    /*
-     * Create a tuple which will hold the handlers.
-     */
-    *handlers = caml_alloc_tuple(NUM_HANDLERS);
-    for(i = 0; i < NUM_HANDLERS; i++) {
-	Field(*handlers, i) = Val_unit;
+    native = caml_alloc_custom(&xml_parser_ops, sizeof(XML_Parser), 1, 5000);
+    XML_Native_val(native) = NULL;
+    handlers = caml_alloc_tuple(NUM_HANDLERS);
+    for (i = 0; i < NUM_HANDLERS; i++) {
+        Store_field(handlers, i, Val_unit);
     }
-
-    /*
-     * Associate it as user data with the parser. This is possible because
-     * a global root will not be relocated.
-     */
-    XML_SetUserData(xml_parser, handlers);
-
+    parser = caml_alloc_tuple(2);
+    Store_field(parser, 0, native);
+    Store_field(parser, 1, handlers);
     CAMLreturn (parser);
+}
+
+static void
+set_native_parser(value parser, XML_Parser native)
+{
+    if (native == NULL) caml_raise_out_of_memory();
+    XML_Parser_val(parser) = native;
+    XML_SetUserData(native, NULL);
 }
 
 /*
@@ -167,8 +154,11 @@ create_ocaml_expat_parser(XML_Parser xml_parser)
 CAMLprim value
 expat_XML_ParserCreate(value encoding)
 {
-
-    return create_ocaml_expat_parser(XML_ParserCreate(String_option_val(encoding)));
+    CAMLparam1(encoding);
+    CAMLlocal1(parser);
+    parser = create_ocaml_expat_parser();
+    set_native_parser(parser, XML_ParserCreate(String_option_val(encoding)));
+    CAMLreturn (parser);
 }
 
 /*
@@ -178,8 +168,12 @@ expat_XML_ParserCreate(value encoding)
 CAMLprim value
 expat_XML_ParserCreateNS(value encoding, value sep)
 {
-    return create_ocaml_expat_parser(XML_ParserCreateNS(String_option_val(encoding),
-							(char) Long_val(sep)));
+    CAMLparam2(encoding, sep);
+    CAMLlocal1(parser);
+    parser = create_ocaml_expat_parser();
+    set_native_parser(parser, XML_ParserCreateNS(String_option_val(encoding),
+                                               (char) Long_val(sep)));
+    CAMLreturn (parser);
 }
 
 /*
@@ -188,47 +182,21 @@ expat_XML_ParserCreateNS(value encoding, value sep)
  *   "expat_XML_ExternalEntityParserCreate"
  */
 CAMLprim value
-expat_XML_ExternalEntityParserCreate(value p, value context, value encoding) {
+expat_XML_ExternalEntityParserCreate(value p, value context, value encoding)
+{
     CAMLparam3(p, context, encoding);
     CAMLlocal1(parser);
     int i;
-    value *handlers, *parent_handlers;
 
-    XML_Parser xml_parser = \
-	XML_ExternalEntityParserCreate(XML_Parser_val(p),
-				       String_option_val(context),
-				       String_option_val(encoding));
-    parser = caml_alloc_custom(&xml_parser_ops, sizeof(XML_Parser), 1, 5000);
-    XML_Parser_val(parser) = xml_parser;
-
-    /*
-     * Malloc a value for a tuple which will contain the callback
-     * handlers and register it as global root.
-     */
-    handlers = caml_stat_alloc(sizeof *handlers);
-    *handlers = Val_unit;
-    caml_register_global_root(handlers);
-
-    /*
-     * Create a tuple which will hold the handlers, and inherit the
-     * handlers installed in the parent parser.
-     */
-    parent_handlers = XML_GetUserData(xml_parser);
-    *handlers = caml_alloc_tuple(NUM_HANDLERS);
-    for(i = 0; i < NUM_HANDLERS; i++) {
-	Field(*handlers, i) = Field(*parent_handlers, i);
+    parser = create_ocaml_expat_parser();
+    set_native_parser(parser, XML_ExternalEntityParserCreate(XML_Parser_val(p),
+                                                            String_option_val(context),
+                                                            String_option_val(encoding)));
+    for (i = 0; i < NUM_HANDLERS; i++) {
+        Store_field(XML_Handlers_val(parser), i, Field(XML_Handlers_val(p), i));
     }
-
-    /*
-     * Associate inherited handlers it as user data with the
-     * parser. This is possible because a global root will not be
-     * relocated.
-     */
-    XML_SetUserData(xml_parser, handlers);
-
     CAMLreturn (parser);
 }
-
 
 /*
  * get_base : expat_parser -> string option
@@ -258,6 +226,12 @@ expat_XML_SetBase(value parser, value string)
 
     CAMLreturn (Val_unit);
 }
+
+/*
+ * Retain the position APIs supported by older Expat versions.
+ */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 /*
  * external get_current_byte_index : expat_parser -> int =
@@ -299,6 +273,8 @@ expat_XML_GetCurrentLineNumber(value parser)
     return Val_long(XML_GetCurrentLineNumber(XML_Parser_val(parser)));
 }
 
+#pragma GCC diagnostic pop
+
 /*
  * external expat_version : unit -> string = "expat_XML_ExpatVersion"
  */
@@ -327,7 +303,11 @@ CAMLprim value
 expat_XML_ErrorString(value error_code)
 {
     CAMLparam1(error_code);
-    const char *error_string = XML_ErrorString(Int_val(error_code));
+    intnat code = Is_long(error_code) ? Long_val(error_code) : Long_val(Field(error_code, 0));
+    const char *error_string = NULL;
+    if (code >= 0 && code <= INT_MAX) {
+        error_string = XML_ErrorString((enum XML_Error)code);
+    }
 
     /* XML_ErrorString(XML_ERROR_NONE) returns NULL, this check
      * will return an empty string whenever this happens. Note:
@@ -341,19 +321,94 @@ expat_XML_ErrorString(value error_code)
 /*
  * Raise an expat_error exception
  */
+/* Keep this in sync with the last nullary constructor of xml_error. */
+#define EXPAT_LAST_KNOWN_ERROR 44
+
 static void
 expat_error(int error_code)
 {
-    static value * expat_error_exn = NULL;
+    CAMLparam0();
+    CAMLlocal1(error);
+    static const value *expat_error_exn = NULL;
 
-    if(expat_error_exn == NULL) {
-	expat_error_exn = caml_named_value("expat_error");
-	if(expat_error_exn == NULL) {
-	    caml_invalid_argument("Exception Expat_error not initialized");
-	}
+    if (expat_error_exn == NULL) {
+        expat_error_exn = caml_named_value("expat_error");
+        if (expat_error_exn == NULL) {
+            caml_invalid_argument("Exception Expat_error not initialized");
+        }
     }
 
-    caml_raise_with_arg(*expat_error_exn, Val_long(error_code));
+    if (error_code >= 0 && error_code <= EXPAT_LAST_KNOWN_ERROR) {
+        error = Val_long(error_code);
+    } else {
+        error = caml_alloc(1, 0);
+        Store_field(error, 0, Val_long(error_code));
+    }
+    caml_raise_with_arg(*expat_error_exn, error);
+    CAMLreturn0;
+}
+
+/*
+ * Expat calls handlers only during a native parse. The context points
+ * to OCaml local roots, which the collector updates even if a callback
+ * causes collection. It is removed before returning to OCaml.
+ */
+struct parse_context {
+    XML_Parser parser;
+    value *handlers;
+    value *exception;
+};
+
+static void
+callback_result(struct parse_context *ctx, value result)
+{
+    if (Is_exception_result(result)) {
+        *ctx->exception = Extract_exception(result);
+        XML_StopParser(ctx->parser, XML_FALSE);
+    }
+}
+
+/*
+ * The source string may move during callbacks. Copy to Expat-owned
+ * storage before invoking any callback. Raise callback exceptions only
+ * after the native parse has stopped and cleared its user data.
+ */
+static value
+parse_copy(value parser, const char *data, int len, int final)
+{
+    CAMLparam1(parser);
+    CAMLlocal2(handlers, exception);
+    XML_Parser native = XML_Parser_val(parser);
+    struct parse_context ctx;
+    int status;
+
+    if (XML_GetUserData(native) != NULL) {
+        caml_invalid_argument("Expat: recursive parse of the same parser");
+    }
+
+    handlers = XML_Handlers_val(parser);
+    exception = Val_unit;
+    ctx.parser = native;
+    ctx.handlers = &handlers;
+    ctx.exception = &exception;
+    XML_SetUserData(native, &ctx);
+
+    if (len == 0) {
+        status = XML_Parse(native, NULL, 0, final);
+    } else {
+        void *buffer = XML_GetBuffer(native, len);
+        if (buffer == NULL) {
+            status = XML_STATUS_ERROR;
+        } else {
+            memcpy(buffer, data, len);
+            status = XML_ParseBuffer(native, len, final);
+        }
+    }
+
+    XML_SetUserData(native, NULL);
+    if (exception != Val_unit) caml_raise(exception);
+    if (status == XML_STATUS_ERROR) expat_error(XML_GetErrorCode(native));
+    CAMLreturn (Val_unit);
 }
 
 /*
@@ -363,13 +418,12 @@ CAMLprim value
 expat_XML_Parse(value parser, value string)
 {
     CAMLparam2(parser, string);
-    XML_Parser xml_parser =  XML_Parser_val(parser);
+    mlsize_t len = caml_string_length(string);
 
-    if(!XML_Parse(xml_parser, String_val(string), caml_string_length(string), 0)) {
-	expat_error(XML_GetErrorCode(xml_parser));
+    if (len > INT_MAX) {
+        caml_invalid_argument("Expat.parse");
     }
-
-    CAMLreturn (Val_unit);
+    CAMLreturn (parse_copy(parser, String_val(string), (int)len, 0));
 }
 
 /*
@@ -380,22 +434,18 @@ CAMLprim value
 expat_XML_ParseSub(value vparser, value vstring, value voffset, value vlen)
 {
     CAMLparam2(vparser, vstring);
-    XML_Parser parser =  XML_Parser_val(vparser);
-    int len = Int_val(vlen);
-    int offset = Int_val(voffset);
-    int string_len = caml_string_length(vstring);
-    char *string = String_val(vstring);
+    intnat len = Long_val(vlen);
+    intnat offset = Long_val(voffset);
+    mlsize_t string_len = caml_string_length(vstring);
 
-    /* sanity check on the parameters */
-    if((offset < 0) || (len < 0) || (offset > (string_len - len))) {
-	caml_invalid_argument("Expat.parse_sub");
+    /* Validate before narrowing len to the Expat API's int. */
+    if (offset < 0 || len < 0 || len > INT_MAX ||
+        (mlsize_t)offset > string_len ||
+        (mlsize_t)len > string_len - (mlsize_t)offset) {
+        caml_invalid_argument("Expat.parse_sub");
     }
 
-    if(!XML_Parse(parser, string + offset, len, 0)) {
-	expat_error(XML_GetErrorCode(parser));
-    }
-
-    CAMLreturn (Val_unit);
+    CAMLreturn (parse_copy(vparser, String_val(vstring) + offset, (int)len, 0));
 }
 
 /*
@@ -405,13 +455,7 @@ CAMLprim value
 expat_XML_Final(value parser)
 {
     CAMLparam1(parser);
-    XML_Parser xml_parser =  XML_Parser_val(parser);
-
-    if(!XML_Parse(xml_parser, NULL, 0, 1)) {
-	expat_error(XML_GetErrorCode(xml_parser));
-    }
-
-    CAMLreturn (Val_unit);
+    CAMLreturn (parse_copy(parser, NULL, 0, 1));
 }
 
 /*
@@ -422,8 +466,9 @@ start_element_handler(void *user_data, const char *name, const char **attr)
 {
     CAMLparam0();
     CAMLlocal5(list, cons, prev, att, tag);
-    value *handlers = user_data;
+    struct parse_context *ctx = user_data;
     int i;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
 
     list = Val_unit;
     prev = Val_unit;
@@ -448,7 +493,7 @@ start_element_handler(void *user_data, const char *name, const char **attr)
 	}
     }
     tag = caml_copy_string(name);
-    caml_callback2(Field(*handlers, EXPAT_START_ELEMENT_HANDLER), tag, list);
+    callback_result(ctx, caml_callback2_exn(Field(*ctx->handlers, EXPAT_START_ELEMENT_HANDLER), tag, list));
 
     CAMLreturn0;
 }
@@ -459,9 +504,9 @@ static value set_start_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_START_ELEMENT_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_START_ELEMENT_HANDLER, ocaml_handler);
     XML_SetStartElementHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
@@ -493,11 +538,14 @@ expat_XML_ResetStartElementHandler(value parser)
 static void
 end_element_handler(void *user_data, const char *name)
 {
-    value tag;
-    value *handlers = user_data;
+    CAMLparam0();
+    CAMLlocal1(tag);
+    struct parse_context *ctx = user_data;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
 
     tag = caml_copy_string(name);
-    caml_callback(Field(*handlers, EXPAT_END_ELEMENT_HANDLER), tag);
+    callback_result(ctx, caml_callback_exn(Field(*ctx->handlers, EXPAT_END_ELEMENT_HANDLER), tag));
+    CAMLreturn0;
 }
 
 static value
@@ -506,9 +554,9 @@ set_end_handler(value parser, XML_EndElementHandler c_handler,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_END_ELEMENT_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_END_ELEMENT_HANDLER, ocaml_handler);
     XML_SetEndElementHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
@@ -544,11 +592,12 @@ character_data_handler(void *user_data, const char *data, int len)
 {
     CAMLparam0();
     CAMLlocal1(str);
-    value *handlers = user_data;
+    struct parse_context *ctx = user_data;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
 
     str = caml_alloc_string(len);
-    memcpy(String_val(str), data, len);
-    caml_callback(Field(*handlers, EXPAT_CHARACTER_DATA_HANDLER), str);
+    memcpy(Bytes_val(str), data, len);
+    callback_result(ctx, caml_callback_exn(Field(*ctx->handlers, EXPAT_CHARACTER_DATA_HANDLER), str));
 
     CAMLreturn0;
 }
@@ -559,9 +608,9 @@ static value set_character_data_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_CHARACTER_DATA_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_CHARACTER_DATA_HANDLER, ocaml_handler);
     XML_SetCharacterDataHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
@@ -600,11 +649,12 @@ processing_instruction_handler(void *user_data,  const char *target,
 {
     CAMLparam0();
     CAMLlocal2(t, d);
-    value *handlers = user_data;
+    struct parse_context *ctx = user_data;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
 
     t = caml_copy_string(target);
     d = caml_copy_string(data);
-    caml_callback2(Field(*handlers, EXPAT_PROCESSING_INSTRUCTION_HANDLER), t, d);
+    callback_result(ctx, caml_callback2_exn(Field(*ctx->handlers, EXPAT_PROCESSING_INSTRUCTION_HANDLER), t, d));
 
     CAMLreturn0;
 }
@@ -616,9 +666,9 @@ set_processing_instruction_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers,
+    Store_field(handlers,
 		EXPAT_PROCESSING_INSTRUCTION_HANDLER, ocaml_handler);
     XML_SetProcessingInstructionHandler(xml_parser, c_handler);
 
@@ -659,9 +709,10 @@ comment_handler(void *user_data, const char *data)
     CAMLparam0();
     CAMLlocal1(d);
 
-    value *handlers = user_data;
+    struct parse_context *ctx = user_data;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
     d = caml_copy_string(data);
-    caml_callback(Field(*handlers, EXPAT_COMMENT_HANDLER), d);
+    callback_result(ctx, caml_callback_exn(Field(*ctx->handlers, EXPAT_COMMENT_HANDLER), d));
 
     CAMLreturn0;
 }
@@ -672,9 +723,9 @@ set_comment_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_COMMENT_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_COMMENT_HANDLER, ocaml_handler);
     XML_SetCommentHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
@@ -709,9 +760,10 @@ static void
 start_cdata_handler(void *user_data)
 {
     CAMLparam0();
-    value *handlers = user_data;
+    struct parse_context *ctx = user_data;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
 
-    caml_callback(Field(*handlers, EXPAT_START_CDATA_HANDLER), Val_unit);
+    callback_result(ctx, caml_callback_exn(Field(*ctx->handlers, EXPAT_START_CDATA_HANDLER), Val_unit));
 
     CAMLreturn0;
 }
@@ -723,9 +775,9 @@ set_start_cdata_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_START_CDATA_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_START_CDATA_HANDLER, ocaml_handler);
     XML_SetStartCdataSectionHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
@@ -760,9 +812,10 @@ static void
 end_cdata_handler(void *user_data)
 {
     CAMLparam0();
-    value *handlers = user_data;
+    struct parse_context *ctx = user_data;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
 
-    caml_callback(Field(*handlers, EXPAT_END_CDATA_HANDLER), Val_unit);
+    callback_result(ctx, caml_callback_exn(Field(*ctx->handlers, EXPAT_END_CDATA_HANDLER), Val_unit));
 
     CAMLreturn0;
 }
@@ -774,9 +827,9 @@ set_end_cdata_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_END_CDATA_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_END_CDATA_HANDLER, ocaml_handler);
     XML_SetEndCdataSectionHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
@@ -813,11 +866,12 @@ default_handler(void *user_data, const char *data, int len)
 {
     CAMLparam0();
     CAMLlocal1(d);
-    value *handlers = user_data;
+    struct parse_context *ctx = user_data;
+    if (*ctx->exception != Val_unit) CAMLreturn0;
 
     d = caml_alloc_string(len);
-    memmove(String_val(d), data, len);
-    caml_callback(Field(*handlers, EXPAT_DEFAULT_HANDLER), d);
+    memmove(Bytes_val(d), data, len);
+    callback_result(ctx, caml_callback_exn(Field(*ctx->handlers, EXPAT_DEFAULT_HANDLER), d));
 
     CAMLreturn0;
 }
@@ -829,9 +883,9 @@ set_default_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_DEFAULT_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_DEFAULT_HANDLER, ocaml_handler);
     XML_SetDefaultHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
@@ -871,8 +925,9 @@ external_entity_ref_handler(XML_Parser xml_parser,
 {
     CAMLparam0();
     CAMLlocal4(caml_context, caml_base, caml_systemId, caml_publicId);
-    value *handlers = XML_GetUserData(xml_parser);
+    struct parse_context *ctx = XML_GetUserData(xml_parser);
     value arg[4];
+    if (*ctx->exception != Val_unit) CAMLreturnT(int, XML_STATUS_ERROR);
 
     /*
      * Now put the strings into ocaml values. The parameters context,
@@ -888,9 +943,9 @@ external_entity_ref_handler(XML_Parser xml_parser,
     arg[1] = caml_base;
     arg[2] = caml_systemId;
     arg[3] = caml_publicId;
-    caml_callbackN(Field(*handlers, EXPAT_EXTERNAL_ENTITY_REF_HANDLER), 4, arg);
+    callback_result(ctx, caml_callbackN_exn(Field(*ctx->handlers, EXPAT_EXTERNAL_ENTITY_REF_HANDLER), 4, arg));
 
-    CAMLreturn (XML_STATUS_OK);
+    CAMLreturnT(int, *ctx->exception == Val_unit ? XML_STATUS_OK : XML_STATUS_ERROR);
 }
 
 static value
@@ -900,9 +955,9 @@ set_external_entity_ref_handler(value parser,
 {
     CAMLparam2(parser, ocaml_handler);
     XML_Parser xml_parser = XML_Parser_val(parser);
-    value *handlers = XML_GetUserData(xml_parser);
+    value handlers = XML_Handlers_val(parser);
 
-    Store_field(*handlers, EXPAT_EXTERNAL_ENTITY_REF_HANDLER, ocaml_handler);
+    Store_field(handlers, EXPAT_EXTERNAL_ENTITY_REF_HANDLER, ocaml_handler);
     XML_SetExternalEntityRefHandler(xml_parser, c_handler);
 
     CAMLreturn (Val_unit);
