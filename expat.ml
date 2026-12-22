@@ -37,6 +37,25 @@ type xml_error =
   | ENTITY_DECLARED_IN_PE
   | FEATURE_REQUIRES_XML_DTD
   | CANT_CHANGE_FEATURE_ONCE_PARSING
+  | UNBOUND_PREFIX
+  | UNDECLARING_PREFIX
+  | INCOMPLETE_PE
+  | XML_DECL
+  | TEXT_DECL
+  | PUBLICID
+  | SUSPENDED
+  | NOT_SUSPENDED
+  | ABORTED
+  | FINISHED
+  | SUSPEND_PE
+  | RESERVED_PREFIX_XML
+  | RESERVED_PREFIX_XMLNS
+  | RESERVED_NAMESPACE_URI
+  | INVALID_ARGUMENT
+  | NO_BUFFER
+  | AMPLIFICATION_LIMIT_BREACH
+  | NOT_STARTED
+  | UNKNOWN of int
 
 exception Expat_error of xml_error
 
@@ -131,7 +150,7 @@ external set_external_entity_ref_handler : expat_parser ->
   (string option -> string option -> string -> string option -> unit) ->
   unit = "expat_XML_SetExternalEntityRefHandler"
 external reset_external_entity_ref_handler : expat_parser -> unit =
-    "expat_XML_ResetDefaultHandler"
+    "expat_XML_ResetExternalEntityRefHandler"
 
 (* some general parser query calls *)
 external get_current_byte_index : expat_parser -> int =
